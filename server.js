@@ -477,6 +477,35 @@ function send(res, status, body, headers = {}) {
   res.writeHead(status, Object.assign({ 'X-Content-Type-Options': 'nosniff' }, headers));
   res.end(body);
 }
+/* ---------- ความเร็วในการโหลด (v2.3.0) ---------- */
+const APP_VER = (() => { try { return require('./package.json').version; } catch { return '0'; } })();
+const CACHE_TAG = 'udtc-public';
+/** หัวข้อแคชสำหรับหน้าสาธารณะ: เบราว์เซอร์ตรวจใหม่ทุกครั้ง แต่ CDN ของ Vercel เก็บไว้ s วินาที แล้วส่งของเดิมระหว่างดึงใหม่ */
+function publicCache(s = 60, swr = 86400) {
+  return { 'Cache-Control': `public, max-age=0, s-maxage=${s}${swr ? `, stale-while-revalidate=${swr}` : ''}`, 'Vercel-Cache-Tag': CACHE_TAG };
+}
+/** ล้างแคช CDN ของหน้าสาธารณะหลังบันทึกข้อมูล (ทำงานเฉพาะบน Vercel ที่มี @vercel/functions) */
+let vfn;
+async function purgePublicCache() {
+  if (!CLOUD.onVercel) return;
+  try {
+    if (vfn === undefined) { try { vfn = require('@vercel/functions'); } catch { vfn = null; } }
+    const f = vfn && (vfn.dangerouslyDeleteByTag || vfn.invalidateByTag);
+    if (f) await Promise.race([f.call(vfn, CACHE_TAG), new Promise(r => setTimeout(r, 3000))]);
+  } catch (e) { console.error('ล้างแคช CDN ไม่สำเร็จ:', e.message); }
+}
+/** ภาพ N ภาพแรกโหลดทันที (ภาพที่ lazy ใน iframe ขนาดเล็กจะรอจน iframe ขยาย ทำให้ปุ่ม/ภาพขึ้นช้า) */
+function eagerFirst(html, n = 8) {
+  let i = 0;
+  return html.replace(/<img ([^>]*?)loading="lazy"/g, (m, a) => (i++ < n ? `<img ${a}${i === 1 ? 'fetchpriority="high" ' : ''}loading="eager"` : m));
+}
+/** โหลด CSS แบบไม่บล็อกการแสดงผล */
+function asyncCss(href) { return `<link rel="stylesheet" href="${href}" media="print" onload="this.media='all'"><noscript><link rel="stylesheet" href="${href}"></noscript>`; }
+const FONT_PRE = '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>';
+function hashStr(t) { let h = 2166136261; for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36) + ':' + t.length.toString(36); }
+/** กุญแจของ CSS Tailwind ที่เก็บไว้ — เปลี่ยนเมื่อ HTML/JS ของโค้ด (รวมส่วนที่ดึงมา) เปลี่ยน */
+function twKeyOf(w) { return hashStr(expandCode(w.code && w.code.html) + '\n' + ((w.code && w.code.js) || '')); }
+function blobOrigin() { const m = (db.media || []).map(x => String(x.url).match(/^https:\/\/[^/]+/)).find(Boolean); return m ? m[0] : ''; }
 function json(res, status, data) {
   send(res, status, JSON.stringify(data), { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
 }
@@ -605,7 +634,7 @@ async function listOps(req, res, arr, seg, m) {
 /** ส่วนแสดงผลแบบเขียนโค้ด HTML / CSS / JS */
 function normCode(c) {
   c = c && typeof c === 'object' ? c : {};
-  return { html: String(c.html || '').slice(0, 600000), css: String(c.css || '').slice(0, 200000), js: String(c.js || '').slice(0, 100000), tailwind: !!c.tailwind, pad: c.pad === false ? false : true };
+  return { html: String(c.html || '').slice(0, 600000), css: String(c.css || '').slice(0, 200000), js: String(c.js || '').slice(0, 100000), tailwind: !!c.tailwind, pad: c.pad === false ? false : true, twCss: c.tailwind && typeof c.twCss === 'string' ? c.twCss.slice(0, 400000) : '', twKey: c.tailwind && typeof c.twKey === 'string' ? c.twKey.slice(0, 40) : '' };
 }
 /** แทนที่ {{widget:slug}} ด้วยเนื้อหาของส่วนแสดงผลอื่น (ซ้อนได้ 2 ชั้น) */
 function expandCode(html, depth = 0) {
@@ -1216,15 +1245,26 @@ ${links ? links + '\n' : ''}<style>${css}</style>
 }
 function widgetFonts(w) { return [w, ...tabChildren(w)].flatMap(x => (x.items || []).flatMap(i => [i.style && i.style.font, i.ts && i.ts.font, i.tb && i.tb.st && i.tb.st.font, i.vp && i.vp.on && i.vp.font])).filter(Boolean); }
 function needsFa(w) { if (w.layout === 'code' && w.code && /\bfa-[a-z]/.test(w.code.html)) return true; return [w, ...tabChildren(w), ...codeChildren(w)].some(x => (x.items || []).some(i => i.iconFa || (i.ts && i.ts.iconFa) || (i.type === 'video' && i.vp && i.vp.on && i.vp.icon !== '')) || (x.tabs || []).some(t => t.iconFa)); }
+/** Tailwind ของส่วนแสดงผลแบบโค้ด: ใช้ CSS ที่เก็บไว้ตอนบันทึก (เร็ว) ถ้ายังไม่ตรงกับโค้ดจึงโหลด Tailwind CDN */
+function twHead(w, opts = {}) {
+  if (!(w.layout === 'code' && w.code && w.code.tailwind)) return '';
+  const key = twKeyOf(w);
+  if (!opts.twCapture && w.code.twCss && w.code.twKey === key) return `<style data-tw>${w.code.twCss.replace(/<\/style/gi, '<\\/style')}</style>`;
+  const cdn = '<script src="https://cdn.tailwindcss.com"></script><script>tailwind.config={corePlugins:{preflight:false}}</script>';
+  if (!opts.twCapture) return cdn;
+  // หน้าตัวอย่างในหลังบ้าน: ส่ง CSS ที่ Tailwind สร้างกลับไปให้ตัวแก้ไขเก็บไว้
+  return cdn + `<script>(function(){var K=${JSON.stringify(key)};function grab(){var c='';document.querySelectorAll('style').forEach(function(s){if(!s.hasAttribute('data-uw')&&/tailwindcss|--tw-/.test(s.textContent))c+=s.textContent});if(c)parent.postMessage({type:'uw-twcss',key:K,css:c},'*')}addEventListener('load',function(){setTimeout(grab,800);setTimeout(grab,2500)})})()</script>`;
+}
 function renderWidgetDoc(w, opts = {}) {
-  return `<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  const doc = `<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(w.name)}</title><base target="_top">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet">
-${needsFa(w) ? `<link rel="stylesheet" href="${UB.FA_CSS}">` : ''}
-${UB.fontUrl(widgetFonts(w)) ? `<link rel="stylesheet" href="${UB.fontUrl(widgetFonts(w))}">` : ''}
-${w.layout === 'code' && w.code && w.code.tailwind ? '<script src="https://cdn.tailwindcss.com"></script><script>tailwind.config={corePlugins:{preflight:false}}</script>' : ''}
-<style>${WIDGET_CSS}${UB.CSS}body{background:${w.bg === 'transparent' ? 'transparent' : w.bg}}</style>${codeCss(w) ? `\n<style>${codeCss(w).replace(/<\/style/gi, '<\\/style')}</style>` : ''}</head>
-<body>${renderWidgetInner(w, opts)}<script>${WIDGET_JS}</script>${w.layout === 'code' && w.code && w.code.js ? `<script>try{(function(root){${w.code.js.replace(/<\/script/gi, '<\\/script')}\n})(document.querySelector('.uw-code'));}catch(e){console.error(e)}</script>` : ''}</body></html>`;
+${FONT_PRE}${blobOrigin() ? `<link rel="preconnect" href="${blobOrigin()}">` : ''}${asyncCss('https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap')}
+${needsFa(w) ? asyncCss(UB.FA_CSS) : ''}
+${UB.fontUrl(widgetFonts(w)) ? asyncCss(UB.fontUrl(widgetFonts(w))) : ''}
+${twHead(w, opts)}
+<style data-uw>${WIDGET_CSS}${UB.CSS}body{background:${w.bg === 'transparent' ? 'transparent' : w.bg}}</style>${codeCss(w) ? `\n<style data-uw>${codeCss(w).replace(/<\/style/gi, '<\\/style')}</style>` : ''}</head>
+<body>${eagerFirst(renderWidgetInner(w, opts))}<script>${WIDGET_JS}</script>${w.layout === 'code' && w.code && w.code.js ? `<script>try{(function(root){${w.code.js.replace(/<\/script/gi, '<\\/script')}\n})(document.querySelector('.uw-code'));}catch(e){console.error(e)}</script>` : ''}</body></html>`;
+  return doc;
 }
 
 
@@ -1490,7 +1530,7 @@ function demoIntro(intros) {
 function navPages() {
   return db.pages.filter(p => p.status === 'published' && p.showInMenu).sort((a, b) => (a.menuOrder || 0) - (b.menuOrder || 0));
 }
-function layoutPage({ title, body, description = '', active = '', embed = false, transparent = false, header = true, footer = true }) {
+function layoutPage({ title, body, description = '', active = '', embed = false, transparent = false, header = true, footer = true, tw = false }) {
   const s = db.settings;
   const nav = navPages();
   const logo = s.logo ? `<img src="${esc(s.logo)}" alt="" class="h-11 w-11 object-contain">` : '';
@@ -1512,10 +1552,12 @@ function layoutPage({ title, body, description = '', active = '', embed = false,
   return `<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)} | ${esc(s.siteName)}</title>${description ? `<meta name="description" content="${esc(description)}">` : ''}
 <link rel="icon" href="${esc(s.logo || '/assets/logo.svg')}">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="${UB.FA_CSS}">
-<script src="https://cdn.tailwindcss.com"></script>
-<script>tailwind.config={theme:{extend:{fontFamily:{sans:['Sarabun','system-ui','sans-serif']}}}}</script>
+${FONT_PRE}${blobOrigin() ? `<link rel="preconnect" href="${blobOrigin()}">` : ''}
+${asyncCss('https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700&display=swap')}
+${/fa-[a-z]/.test(body) ? asyncCss(UB.FA_CSS) : ''}
+<link rel="stylesheet" href="/assets/site.css?v=${APP_VER}">
+${tw ? `<script src="https://cdn.tailwindcss.com"></script>
+<script>tailwind.config={theme:{extend:{fontFamily:{sans:['Sarabun','system-ui','sans-serif']}}}}</script>` : ''}
 <style>:root{--primary:${s.primary};--accent:${s.accent}}body{font-family:'Sarabun',system-ui,sans-serif}
 .prose-text p{margin:0 0 1em;line-height:1.85}.prose-text a{color:var(--primary);text-decoration:underline}
 .nav-link.active{color:var(--primary);border-color:var(--accent)}${UB.CSS}</style>${embed ? '' : '</head>'}
@@ -1566,7 +1608,7 @@ function renderBlock(b) {
     case 'widget': {
       const w = db.widgets.find(x => x.slug === b.widgetSlug);
       if (!w) return '';
-      return `<iframe src="/embed/${esc(w.slug)}${b.full ? '?full=1' : ''}" data-uw-embed title="${esc(w.name)}" class="w-full block" style="border:0;min-height:120px" loading="lazy"></iframe>`;
+      return `<iframe src="/embed/${esc(w.slug)}${b.full ? '?full=1' : ''}" data-uw-embed title="${esc(w.name)}" class="w-full block" style="border:0;min-height:120px" loading="${renderBlock.n++ < 3 ? 'eager' : 'lazy'}"></iframe>`;
     }
     case 'notice': {
       const [c, ic] = TONES[b.tone];
@@ -1586,6 +1628,7 @@ function renderBlock(b) {
   return '';
 }
 function renderPage(p, preview = false, opt = {}) {
+  renderBlock.n = 0;
   const cover0 = p.cover ? `<div class="relative h-56 sm:h-72 overflow-hidden"><img src="${esc(p.cover)}" class="absolute inset-0 w-full h-full object-cover" alt=""><div class="absolute inset-0 bg-gradient-to-t from-slate-900/80 to-slate-900/10"></div>
     <div class="relative max-w-6xl mx-auto px-4 sm:px-6 h-full flex flex-col justify-end pb-8"><h1 class="text-3xl sm:text-4xl font-bold text-white">${esc(p.title)}</h1>${p.description ? `<p class="text-slate-200 mt-2 max-w-2xl">${esc(p.description)}</p>` : ''}</div></div>`
     : `<div class="bg-white border-b border-slate-200"><div class="max-w-6xl mx-auto px-4 sm:px-6 py-10"><nav class="text-sm text-slate-500 mb-3"><a href="/" class="hover:underline">หน้าหลัก</a> <span class="mx-1">/</span> ${esc(p.title)}</nav><h1 class="text-3xl sm:text-4xl font-bold" style="color:var(--primary)">${esc(p.title)}</h1>${p.description ? `<p class="text-slate-600 mt-2 max-w-3xl">${esc(p.description)}</p>` : ''}</div></div>`;
@@ -1594,7 +1637,8 @@ function renderPage(p, preview = false, opt = {}) {
   const banner = preview && p.status !== 'published' ? `<div class="bg-amber-100 text-amber-900 text-center text-sm py-2">โหมดดูตัวอย่าง — หน้านี้ยังเป็น "ฉบับร่าง" ผู้เข้าชมทั่วไปจะมองไม่เห็น</div>` : '';
   const body = `${banner}${cover}<div class="max-w-6xl mx-auto px-4 sm:px-6 ${showT || ch.header ? 'py-10' : 'py-6'} space-y-6">${p.blocks.map(renderBlock).join('\n')}
     ${ch.updated ? `<div class="pt-6 text-xs text-slate-400">ปรับปรุงล่าสุด ${new Date(p.updatedAt).toLocaleString('th-TH', { dateStyle: 'long', timeStyle: 'short', timeZone: 'Asia/Bangkok' })}</div>` : ''}</div>`;
-  return layoutPage({ title: p.title, description: p.description, body: opt.embed ? addSrcset(body).replace('px-4 sm:px-6 py-10 space-y-6', 'px-4 sm:px-6 py-6 space-y-6') : addSrcset(body), active: p.slug, embed: !!opt.embed, transparent: !!opt.transparent, header: ch.header, footer: ch.footer });
+  const tw = p.blocks.some(b => b.type === 'html' && /class=/.test(b.html || ''));
+  return layoutPage({ tw, title: p.title, description: p.description, body: opt.embed ? addSrcset(eagerFirst(body, 4)).replace('px-4 sm:px-6 py-10 space-y-6', 'px-4 sm:px-6 py-6 space-y-6') : addSrcset(eagerFirst(body, 4)), active: p.slug, embed: !!opt.embed, transparent: !!opt.transparent, header: ch.header, footer: ch.footer });
 }
 function renderHome() {
   const s = db.settings;
@@ -1816,7 +1860,7 @@ async function api(req, res, pathname, query) {
   if (seg[0] === 'code-preview' && m === 'POST') {
     const b = await readJson(req);
     const w = normWidget({ name: 'preview', layout: 'code', bg: b.bg || '#ffffff', padding: b.padding == null ? 16 : b.padding, code: b.code || { html: b.html || '' } });
-    return send(res, 200, renderWidgetDoc(w), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    return send(res, 200, renderWidgetDoc(w, { twCapture: true }), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
   }
   if (seg[0] === 'pages') {
     if (!seg[1]) {
@@ -2169,7 +2213,7 @@ async function route(req, res) {
       const slug = pathname.split('/')[2];
       const w = db.widgets.find(x => x.slug === slug);
       if (!w) return send(res, 404, '<!doctype html><meta charset="utf-8"><p style="font-family:sans-serif;color:#94a3b8;text-align:center;padding:20px">ไม่พบส่วนแสดงผล</p>', { 'Content-Type': 'text/html; charset=utf-8' });
-      return send(res, 200, renderWidgetDoc(w, { full: u.searchParams.get('full') === '1' }), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      return send(res, 200, renderWidgetDoc(w, { full: u.searchParams.get('full') === '1' }), { 'Content-Type': 'text/html; charset=utf-8', ...publicCache() });
     }
     if (pathname.startsWith('/uploads/')) {
       if (BLOB || CLOUD.onVercel) return notFound(res, 'ไฟล์นี้อยู่ในเครื่องแม่ข่ายเดิม — ย้ายไฟล์ขึ้น Vercel Blob ด้วยสคริปต์ย้ายข้อมูล');
@@ -2185,7 +2229,10 @@ async function route(req, res) {
       if (!it) return notFound(res, 'ยังไม่มีหน้า Intro');
       // ลิงก์กลาง /intro: เปิดค้างไว้ถึงเวลาเปลี่ยนหน้า → โหลดใหม่เอง
       const nx = !slug && !pv && !sim ? nextIntroChange(at) : null;
-      return send(res, 200, renderIntro(it, { preview: pv, reloadIn: nx ? nx - at : 0 }), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      // แคชที่ CDN ได้สั้นๆ แต่ต้องไม่เลยเวลาเปลี่ยนหน้า Intro ถัดไป
+      const left = nx ? Math.floor((nx - at) / 1000) - 1 : 30;
+      const cc = pv || sim || currentUser(req) || left < 5 ? { 'Cache-Control': 'no-store' } : publicCache(Math.min(30, left), 0);
+      return send(res, 200, renderIntro(it, { preview: pv, reloadIn: nx ? nx - at : 0 }), { 'Content-Type': 'text/html; charset=utf-8', ...cc });
     }
     if (pathname.startsWith('/p/')) {
       const slug = pathname.split('/')[2];
@@ -2193,9 +2240,9 @@ async function route(req, res) {
       const preview = !!currentUser(req);
       if (!p || (p.status !== 'published' && !preview)) return notFound(res);
       const q = u.searchParams, embed = q.get('embed') === '1';
-      return send(res, 200, renderPage(p, preview, { embed, noTitle: q.get('title') === '0', transparent: q.get('bg') === '0' }), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      return send(res, 200, renderPage(p, preview, { embed, noTitle: q.get('title') === '0', transparent: q.get('bg') === '0' }), { 'Content-Type': 'text/html; charset=utf-8', ...(preview ? { 'Cache-Control': 'private, no-store' } : publicCache()) });
     }
-    if (pathname === '/') return send(res, 200, renderHome(), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+    if (pathname === '/') return send(res, 200, renderHome(), { 'Content-Type': 'text/html; charset=utf-8', ...(currentUser(req) ? { 'Cache-Control': 'private, no-store' } : publicCache()) });
     return notFound(res);
   } catch (e) {
     console.error(e);
@@ -2225,7 +2272,7 @@ function handler(req, res) {
     res.end = (...a) => {
       if (ended) return res; ended = true;
       if (!dbDirty && !head) { end(...a); resolve(); return res; }
-      flushDb().then(() => { if (head) writeHead(...head); end(...a); },
+      flushDb().then(() => purgePublicCache()).then(() => { if (head) writeHead(...head); end(...a); },
         e => {
           console.error('บันทึกข้อมูลไม่สำเร็จ:', e.message);
           res.removeHeader('Set-Cookie');

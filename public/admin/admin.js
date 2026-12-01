@@ -752,6 +752,15 @@ function mountCodeEditor(host, st, opts = {}) {
   tabs.forEach(t => { tas[t] = $(`[data-code="${t}"]`, host); tas[t].value = st[t] || ''; eds[t] = codeArea(tas[t], { html: t === 'html', onSave: opts.onSave }); });
   const pv = $('[data-cpv]', host);
   let timer = 0, seq = 0;
+  // เก็บ CSS ที่ Tailwind สร้างจากหน้าตัวอย่าง → หน้าเว็บจริงใช้ CSS นี้แทนการโหลด Tailwind CDN (เร็วขึ้นมาก)
+  window.addEventListener('message', function onTw(e) {
+    if (!document.body.contains(pv)) return window.removeEventListener('message', onTw);
+    if (e.source !== pv.contentWindow || !e.data || e.data.type !== 'uw-twcss' || !st.tailwind || opts.page) return;
+    const css = String(e.data.css || '').slice(0, 400000), key = String(e.data.key || '');
+    if (st.twKey === key && st.twCss === css) return;
+    const was = st.twKey; st.twCss = css; st.twKey = key;
+    if (was !== key && opts.onChange) opts.onChange();
+  });
   const refresh = async () => {
     const my = ++seq;
     try {

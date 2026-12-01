@@ -137,7 +137,7 @@
   function buttonHtml(it, opt = {}) {
     const st = norm(it.style);
     const fa = safeIcon(it.iconFa);
-    const img = it.iconImg && !/^\s*(javascript|data|vbscript):/i.test(it.iconImg) ? `<img class="ui ui-img" src="${esc(it.iconImg)}" alt="" loading="lazy" draggable="false">` : '';
+    const img = it.iconImg && !/^\s*(javascript|data|vbscript):/i.test(it.iconImg) ? `<img class="ui ui-img" src="${esc(it.iconImg)}" alt="" decoding="async" draggable="false">` : '';
     const ic = img || (fa ? `<i class="ui ${esc(fa)}" aria-hidden="true"></i>` : (it.icon ? `<span class="ui">${esc(it.icon)}</span>` : ''));
     const pos = !ic && st.iconPos === 'only' ? 'left' : st.iconPos;
     const text = pos === 'only' ? '' : `<span class="ut">${esc(it.title || '')}${it.subtitle ? `<small>${esc(it.subtitle)}</small>` : ''}</span>`;
