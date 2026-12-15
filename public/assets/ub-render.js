@@ -571,7 +571,7 @@ a.ub:focus-visible{outline:3px solid var(--glow);outline-offset:2px}
     if ((m = /(?:dailymotion\.com\/(?:video|embed\/video)\/|dai\.ly\/)([a-z0-9]+)/i.exec(u))) return { kind: 'dailymotion', name: 'Dailymotion', id: m[1], url: u, thumb: `https://www.dailymotion.com/thumbnail/video/${m[1]}` };
     if ((m = /streamable\.com\/(?:e\/)?([a-z0-9]+)/i.exec(u))) return { kind: 'streamable', name: 'Streamable', id: m[1], url: u };
     if (/\.m3u8(\?|#|$)/i.test(u)) return { kind: 'hls', name: 'สตรีม HLS (.m3u8)', url: u };
-    if (/\.(mp4|webm|ogv|ogg|mov|m4v)(\?|#|$)/i.test(u) || /^\/uploads\//.test(u) || /blob\.vercel-storage\.com\//.test(u)) return { kind: 'file', name: 'ไฟล์วีดีโอ', url: u };
+    if (/\.(mp4|webm|ogv|ogg|mov|m4v)(\?|#|$)/i.test(u) || /^\/uploads\//.test(u) || /blob\.vercel-storage\.com\/|\.r2\.dev\//.test(u)) return { kind: 'file', name: 'ไฟล์วีดีโอ', url: u };
     if (frame && /^https:\/\//i.test(u)) return { kind: 'iframe', name: 'โค้ดฝัง (iframe)', url: u };
     return { kind: 'file', name: 'ลิงก์ไฟล์วีดีโอ', url: u, unknown: true };
   }

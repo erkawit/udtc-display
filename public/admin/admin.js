@@ -102,7 +102,7 @@ async function optimizeImage(file, force = false) {
   } finally { bmp.close && bmp.close(); }
 }
 async function shrinkImage(file) { return (await optimizeImage(file)).file; }
-const cloudStorage = () => !!(state.server && state.server.storage === 'blob');
+const cloudStorage = () => !!(state.server && (state.server.storage === 'blob' || state.server.storage === 'r2'));
 function uploadViaServer(file, onProgress, hdr = {}) {
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
@@ -115,7 +115,22 @@ function uploadViaServer(file, onProgress, hdr = {}) {
     x.send(file);
   });
 }
+/** ไฟล์ใหญ่ → PUT ตรงไป Cloudflare R2 ด้วยลิงก์ที่เซิร์ฟเวอร์ลงลายมือชื่อให้ */
+async function uploadDirectToR2(file, onProgress, replaceOf) {
+  const p = await api('POST', '/r2-presign', { name: file.name, size: file.size, type: file.type });
+  await new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('PUT', p.uploadUrl);
+    if (file.type) x.setRequestHeader('Content-Type', file.type);
+    x.upload.onprogress = e => e.lengthComputable && onProgress && onProgress(e.loaded / e.total);
+    x.onload = () => (x.status < 300 ? resolve() : reject(new Error(`อัปโหลดไป Cloudflare R2 ไม่สำเร็จ (HTTP ${x.status})`)));
+    x.onerror = () => reject(new Error('อัปโหลดไป Cloudflare R2 ไม่ได้ — ตรวจการตั้งค่า CORS ของ bucket (ดู DEPLOY-VERCEL.md)'));
+    x.send(file);
+  });
+  return api('POST', '/media/register', { url: p.url, name: file.name, size: file.size, replaceOf: replaceOf || undefined });
+}
 async function uploadDirectToBlob(file, onProgress, replaceOf) {
+  if (state.server && state.server.storage === 'r2') return uploadDirectToR2(file, onProgress, replaceOf);
   let mod;
   try { mod = await import(BLOB_CLIENT_URL); } catch { throw new Error('โหลดตัวอัปโหลดไฟล์ใหญ่ไม่ได้ (esm.sh) — ตรวจการเชื่อมต่ออินเทอร์เน็ต'); }
   const ext = ((file.name.match(/\.[a-z0-9]+$/i) || [''])[0]).toLowerCase();
@@ -346,7 +361,7 @@ async function viewDashboard() {
   <div class="card p-5 mt-4">
     <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
       <div><h3 class="font-semibold text-slate-900">${state.server && state.server.cloud ? 'ที่อยู่ของระบบ (ออนไลน์)' : 'ที่อยู่สำหรับเครื่องลูกข่าย'}</h3><p class="text-sm text-slate-500">${state.server && state.server.cloud ? 'ทำงานบน Vercel — เปิดได้จากทุกที่ที่มีอินเทอร์เน็ต' : `เครื่องในเครือข่ายเดียวกันเข้าใช้งานผ่านที่อยู่นี้ · เครื่องแม่ข่าย: <span class="font-mono">${esc(state.server ? state.server.hostname : '')}</span> พอร์ต <span class="font-mono">${state.server ? state.server.port : ''}</span>`}</p>
-        <p class="text-xs mt-1.5 flex flex-wrap gap-1.5">${state.server ? `<span class="px-2 py-0.5 rounded-full ${state.server.db === 'neon' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}">ฐานข้อมูล: ${state.server.db === 'neon' ? 'Neon (คลาวด์)' : 'ไฟล์ในเครื่อง'}</span><span class="px-2 py-0.5 rounded-full ${state.server.storage === 'blob' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}">ไฟล์ภาพ: ${state.server.storage === 'blob' ? 'Vercel Blob (คนนอกเห็นได้)' : 'โฟลเดอร์ในเครื่อง'}</span>` : ''}</p></div>
+        <p class="text-xs mt-1.5 flex flex-wrap gap-1.5">${state.server ? `<span class="px-2 py-0.5 rounded-full ${state.server.db === 'neon' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}">ฐานข้อมูล: ${state.server.db === 'neon' ? 'Neon (คลาวด์)' : 'ไฟล์ในเครื่อง'}</span><span class="px-2 py-0.5 rounded-full ${state.server.storage !== 'disk' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}">ไฟล์ภาพ: ${state.server.storage === 'r2' ? 'Cloudflare R2 (คนนอกเห็นได้)' : state.server.storage === 'blob' ? 'Vercel Blob (คนนอกเห็นได้)' : 'โฟลเดอร์ในเครื่อง'}</span>` : ''}</p></div>
       ${state.user.role === 'admin' ? '<a href="#/settings" class="btn btn-light btn-sm">ตั้งค่าที่อยู่</a>' : ''}
     </div>
     <div class="grid md:grid-cols-2 gap-3 mt-4">
@@ -507,7 +522,7 @@ function embedCodes(w) {
 }
 /* ---------------- ส่งออกโค้ด HTML + CSS (ไม่ใช้ iframe) ---------------- */
 function showExport(w) {
-  const cloudFiles = !!(state.server && state.server.storage === 'blob');
+  const cloudFiles = cloudStorage();
   let res = null, full = false, font = true, inline = !cloudFiles, pvW = '100%';
   openModal({
     title: `ส่งออกโค้ด HTML + CSS — ${esc(w.name)}`, size: 'max-w-6xl',
@@ -3581,6 +3596,7 @@ async function viewMedia() {
     $('#mbar').innerHTML = `<label class="flex items-center gap-2 cursor-pointer select-none"><input type="checkbox" id="mAll" class="w-4 h-4 accent-navy-800" ${allOn ? 'checked' : ''} ${f.length ? '' : 'disabled'}> เลือกทั้งหมดที่แสดง (${f.length})</label>
       <span class="text-slate-400">·</span><span class="text-slate-500">ทั้งหมด ${list.length} ไฟล์ · ${fmtSize(totalSize)}${list.some(x => !x.usedIn.length) ? ` · ไม่ได้ใช้งาน ${list.filter(x => !x.usedIn.length).length} ไฟล์` : ''}</span>
       ${(() => { const h = optCandidates(list); return h.length ? `<button class="btn btn-gold btn-sm" id="mOpt" title="ย่อภาพที่ใหญ่เกินเป็น WebP ≤1920px + สร้างภาพย่อสำหรับมือถือ แล้วเปลี่ยนทุกจุดที่ใช้ภาพนั้นให้อัตโนมัติ">⚡ ลดขนาดภาพ ${h.length} ไฟล์ (${fmtSize(h.reduce((a, x) => a + (x.size || 0), 0))})</button>` : list.some(x => x.kind === 'image') ? '<span class="text-xs text-emerald-700">✓ ภาพทั้งหมดขนาดเหมาะสมแล้ว</span>' : ''; })()}
+      ${(() => { const n = state.server && state.server.storage === 'r2' ? list.filter(x => /blob\.vercel-storage\.com\//.test(x.url) || /blob\.vercel-storage\.com\//.test(x.sm || '')).length : 0; return n ? `<button class="btn btn-primary btn-sm" id="mMig" title="คัดลอกไฟล์จาก Vercel Blob ไป Cloudflare R2 แล้วเปลี่ยนที่อยู่ภาพทุกจุดให้อัตโนมัติ">☁ ย้ายไฟล์ไป Cloudflare R2 (${n} ไฟล์)</button>` : ''; })()}
       <span class="ml-auto flex items-center gap-2">${sel.size ? `<span class="font-semibold text-navy-800">เลือกแล้ว ${sel.size} ไฟล์</span><button class="btn btn-light btn-sm" id="mClear">ยกเลิกเลือก</button>
         <button class="btn btn-sm !bg-rose-600 !text-white hover:!bg-rose-700" id="mDel">${icon('trash', 'w-3.5 h-3.5')} ลบที่เลือก</button>` : '<span class="text-xs text-slate-400">ติ๊กช่องที่มุมภาพเพื่อเลือกหลายไฟล์</span>'}</span>`;
     $('#mg').innerHTML = f.map(x => `<div class="card overflow-hidden group relative ${sel.has(x.id) ? 'ring-2 ring-navy-600' : ''}">
@@ -3601,6 +3617,21 @@ async function viewMedia() {
     const all = $('#mAll'); if (all) all.onchange = () => { f.forEach(x => all.checked ? sel.add(x.id) : sel.delete(x.id)); draw(); };
     const cl = $('#mClear'); if (cl) cl.onclick = () => { sel.clear(); draw(); };
     const dl = $('#mDel'); if (dl) dl.onclick = () => removeMany(list.filter(x => sel.has(x.id)));
+    const mg = $('#mMig'); if (mg) mg.onclick = async () => {
+      Swal.fire({ title: 'กำลังย้ายไฟล์ไป Cloudflare R2...', html: '<div id="migst" class="text-sm text-slate-600">เริ่มต้น</div>', allowOutsideClick: false, showConfirmButton: false });
+      let total = 0, last;
+      try {
+        for (let round = 0; round < 60; round++) {
+          last = await api('POST', '/media/migrate-r2');
+          total += last.done; $('#migst').textContent = `ย้ายแล้ว ${total} ไฟล์ · เหลือ ${last.remaining}`;
+          if (!last.remaining || !last.done) break;
+        }
+        Swal.close();
+        if (last.remaining && last.failed.length) fail(`ย้ายได้ ${total} ไฟล์ เหลือ ${last.remaining} ไฟล์ที่ยังย้ายไม่ได้ — ${last.failed[0].error}${/403/.test(last.failed[0].error) ? ' (รอให้ Vercel Blob กลับมาใช้งานได้ หรือกด "แทนที่ไฟล์" แล้วอัปโหลดไฟล์ต้นฉบับใหม่)' : ''}`);
+        else ok(`ย้ายไฟล์ไป Cloudflare R2 สำเร็จ ${total} ไฟล์`);
+      } catch (e) { Swal.close(); fail(e.message); }
+      list = await api('GET', '/media'); draw();
+    };
     const mo = $('#mOpt'); if (mo) mo.onclick = async () => { const items = sel.size ? optCandidates(list.filter(x => sel.has(x.id))) : optCandidates(list); if (await optimizeMedia(items.length ? items : optCandidates(list))) { list = await api('GET', '/media'); draw(); } };
   };
   const up = async files => { if (!files.length) return; await uploadMany(files); list = await api('GET', '/media'); draw(); };

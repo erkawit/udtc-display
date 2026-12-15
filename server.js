@@ -28,7 +28,7 @@ const MAX_UPLOAD = 200 * 1024 * 1024; // 200 MB
 const SESSION_HOURS = 12;
 const CLOUD = require('./lib/cloud.js').createCloud(CONFIG);
 const NEON = CLOUD.dbMode === 'neon';
-const BLOB = CLOUD.storage === 'blob';
+const BLOB = CLOUD.storage !== 'disk';   // เก็บไฟล์บนคลาวด์ (Cloudflare R2 หรือ Vercel Blob)
 const SERVER_PUT_MAX = 4 * 1024 * 1024;   // Vercel รับข้อมูลผ่านฟังก์ชันได้ไม่เกิน 4.5 MB ต่อครั้ง
 const CLIENT_UPLOAD_MAX = 200 * 1024 * 1024;
 
@@ -1664,7 +1664,7 @@ function renderHome() {
 /** ลบไฟล์จริง (Vercel Blob หรือโฟลเดอร์ uploads/) */
 async function removeMediaFile(it) {
   if (it.sm) { const sm = it.sm; await removeMediaFile({ url: sm }); }
-  if (CLOUD.isBlobUrl(it.url)) { if (BLOB) await CLOUD.blobDel(it.url).catch(e => console.error('ลบไฟล์ใน Blob ไม่ได้:', e.message)); }
+  if (CLOUD.isCloudUrl(it.url)) await CLOUD.fileDel(it.url).catch(e => console.error('ลบไฟล์บนคลาวด์ไม่ได้:', e.message));
   else if (!CLOUD.onVercel && String(it.url).startsWith('/uploads/')) { const f = safeJoin(UPLOAD_DIR, it.url.replace(/^\/uploads\//, '')); if (f) fs.rm(f, () => {}); }
 }
 /** เพิ่ม srcset (ภาพย่อ 800px) ให้ <img> ที่มีภาพย่อในคลังสื่อ — มือถือ/การ์ดเล็กโหลดภาพเล็กแทน */
@@ -1679,6 +1679,13 @@ function addSrcset(html, sizes = '100vw') {
   });
 }
 /** แทนที่ที่อยู่ไฟล์เดิมด้วยไฟล์ใหม่ ทุกจุดที่ใช้งาน (ส่วนแสดงผล / หน้าเว็บ / Intro / ตั้งค่า) */
+/** ที่อยู่ไฟล์ Vercel Blob ทั้งหมดที่ยังใช้อยู่ในระบบ (คลังสื่อ + เนื้อหาทุกส่วน) */
+function blobUrlsInUse() {
+  const set = new Set();
+  const txt = JSON.stringify([db.media, db.widgets, db.pages, db.intros, db.settings]);
+  for (const m of txt.matchAll(/https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\/[^"'\s)\\?#]+/gi)) set.add(m[0]);
+  return [...set];
+}
 function replaceUrlEverywhere(oldU, newU) {
   let n = 0;
   const walk = o => {
@@ -1750,8 +1757,19 @@ async function api(req, res, pathname, query) {
     return json(res, 200, { ok: true });
   }
 
+  // ไฟล์ใหญ่ → เบราว์เซอร์อัปโหลดตรงไป Cloudflare R2 ด้วยลิงก์ที่ลงลายมือชื่อไว้
+  if (seg[0] === 'r2-presign' && m === 'POST') {
+    if (CLOUD.storage !== 'r2') return json(res, 400, { error: 'ยังไม่ได้ตั้งค่า Cloudflare R2' });
+    if (!currentUser(req)) return json(res, 401, { error: 'กรุณาเข้าสู่ระบบ' });
+    const b = await readJson(req);
+    const ext = path.extname(String(b.name || '')).toLowerCase();
+    if (!ALLOWED_UPLOAD.has(ext)) return json(res, 400, { error: `ไม่รองรับไฟล์ประเภท ${ext || '(ไม่มีนามสกุล)'}` });
+    if (Number(b.size) > CLIENT_UPLOAD_MAX) return json(res, 413, { error: 'ไฟล์มีขนาดเกิน 200MB' });
+    const { sub, fname } = newUploadName(ext);
+    return json(res, 200, CLOUD.r2Presign(`uploads/${sub}/${fname}`));
+  }
   if (seg[0] === 'blob-upload' && m === 'POST') {
-    if (!BLOB) return json(res, 400, { error: 'ยังไม่ได้ตั้งค่า Vercel Blob' });
+    if (CLOUD.storage !== 'blob') return json(res, 400, { error: 'ยังไม่ได้ตั้งค่า Vercel Blob' });
     const body = await readJson(req);
     const r = await CLOUD.handleClientUpload(req, body, {
       maxBytes: CLIENT_UPLOAD_MAX,
@@ -1909,11 +1927,30 @@ async function api(req, res, pathname, query) {
       db.media = db.media.filter(x => !ids.has(x.id)); save();
       return json(res, 200, { ok: true, deleted: del.length });
     }
+    // ย้ายไฟล์จาก Vercel Blob ไป Cloudflare R2 ทีละชุด แล้วเปลี่ยนที่อยู่ไฟล์ทุกจุดให้อัตโนมัติ
+    if (seg[1] === 'migrate-r2' && m === 'POST') {
+      if (CLOUD.storage !== 'r2') return json(res, 400, { error: 'ยังไม่ได้ตั้งค่า Cloudflare R2' });
+      const all = blobUrlsInUse(), failed = [], t0 = Date.now(); let done = 0;
+      for (const old of all) {
+        if (Date.now() - t0 > 20000) break;
+        try {
+          const r = await fetch(old);
+          if (!r.ok) throw new Error(r.status === 403 ? 'Blob ยังถูกระงับ (403)' : 'HTTP ' + r.status);
+          const key = decodeURIComponent(new URL(old).pathname.slice(1));
+          const nu = await CLOUD.r2Put(key, Buffer.from(await r.arrayBuffer()), r.headers.get('content-type') || MIME[path.extname(key).toLowerCase()]);
+          replaceUrlEverywhere(old, nu);
+          for (const x of db.media) { if (x.url === old) x.url = nu; if (x.sm === old) x.sm = nu; }
+          done++;
+        } catch (e) { failed.push({ url: old, error: e.message }); if (/403/.test(e.message) && failed.length >= 3 && !done) break; }
+      }
+      if (done) save();
+      return json(res, 200, { done, failed: failed.slice(0, 20), remaining: blobUrlsInUse().length });
+    }
     if (seg[1] === 'register' && m === 'POST') {
       // หลังเบราว์เซอร์อัปโหลดตรงไป Vercel Blob แล้ว ให้บันทึกรายการลงคลังสื่อ
-      if (!BLOB) return json(res, 400, { error: 'ยังไม่ได้ตั้งค่า Vercel Blob' });
+      if (!BLOB) return json(res, 400, { error: 'ยังไม่ได้ตั้งค่าที่เก็บไฟล์บนคลาวด์' });
       const b = await readJson(req);
-      if (!CLOUD.isBlobUrl(b.url)) return json(res, 400, { error: 'ที่อยู่ไฟล์ไม่ถูกต้อง' });
+      if (!(CLOUD.storage === 'r2' ? CLOUD.isR2Url(b.url) : CLOUD.isBlobUrl(b.url))) return json(res, 400, { error: 'ที่อยู่ไฟล์ไม่ถูกต้อง' });
       if (b.replaceOf) req.headers['x-replace-of'] = String(b.replaceOf);
       return finishUpload(req, res, String(b.name || 'file'), String(b.url), Number(b.size) || 0, user);
     }
@@ -1929,7 +1966,7 @@ async function api(req, res, pathname, query) {
       if (BLOB) {
         if (len > SERVER_PUT_MAX) return json(res, 413, { error: 'ไฟล์ใหญ่กว่า 4 MB ต้องอัปโหลดตรง (รีเฟรชหน้าหลังบ้านแล้วลองใหม่)' });
         const buf = await readBody(req, SERVER_PUT_MAX + 1024);
-        const url = await CLOUD.blobPut(`uploads/${sub}/${fname}`, buf, MIME[ext] || 'application/octet-stream');
+        const url = await CLOUD.filePut(`uploads/${sub}/${fname}`, buf, MIME[ext] || 'application/octet-stream');
         return finishUpload(req, res, orig, url, buf.length, user);
       }
       if (len > MAX_UPLOAD) return json(res, 413, { error: 'ไฟล์มีขนาดเกิน 200MB' });
@@ -1949,7 +1986,7 @@ async function api(req, res, pathname, query) {
     if (seg[2] === 'raw' && m === 'GET') {
       try {
         let buf;
-        if (CLOUD.isBlobUrl(it.url)) { const r = await fetch(it.url); if (!r.ok) throw new Error('HTTP ' + r.status); buf = Buffer.from(await r.arrayBuffer()); }
+        if (CLOUD.isCloudUrl(it.url)) { const r = await fetch(it.url); if (!r.ok) throw new Error('HTTP ' + r.status); buf = Buffer.from(await r.arrayBuffer()); }
         else { const f = localFile(it.url); if (!f || !fs.existsSync(f)) throw new Error('ไม่พบไฟล์'); buf = fs.readFileSync(f); }
         return send(res, 200, buf, { 'Content-Type': MIME[path.extname(String(it.url).split('?')[0]).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-store' });
       } catch (e) { return json(res, 502, { error: 'อ่านไฟล์ไม่ได้: ' + e.message }); }
@@ -2170,7 +2207,7 @@ async function autoBackupCatchUp(ms = Date.now()) {
   return true;
 }
 function serverInfo() {
-  const mode = { db: CLOUD.dbMode, storage: CLOUD.storage, cloud: CLOUD.onVercel, uploadDirectMax: BLOB ? SERVER_PUT_MAX : MAX_UPLOAD };
+  const mode = { db: CLOUD.dbMode, storage: CLOUD.storage, cloud: CLOUD.onVercel, uploadDirectMax: BLOB ? SERVER_PUT_MAX : MAX_UPLOAD, blobLeft: CLOUD.storage === 'r2' ? blobUrlsInUse().length : 0 };
   if (CLOUD.onVercel) return Object.assign(mode, { port: 443, hostname: 'vercel', ips: [], urls: [] });
   return Object.assign(mode, serverInfoLocal());
 }
@@ -2314,7 +2351,7 @@ server.listen(PORT, HOST, () => {
   console.log(`  ▸ หน้าเว็บ     http://localhost:${PORT}/`);
   console.log(`  ▸ หลังบ้าน     http://localhost:${PORT}/admin`);
   ips.forEach(ip => console.log(`  ▸ เครื่องลูกข่าย http://${ip}:${PORT}/   (หลังบ้าน http://${ip}:${PORT}/admin)`));
-  console.log(`  ▸ ฐานข้อมูล: ${NEON ? 'Neon (คลาวด์)' : 'data/db.json'} · ไฟล์อัปโหลด: ${BLOB ? 'Vercel Blob (คลาวด์)' : 'โฟลเดอร์ uploads/'}`);
+  console.log(`  ▸ ฐานข้อมูล: ${NEON ? 'Neon (คลาวด์)' : 'data/db.json'} · ไฟล์อัปโหลด: ${CLOUD.storage === 'r2' ? 'Cloudflare R2 (คลาวด์)' : BLOB ? 'Vercel Blob (คลาวด์)' : 'โฟลเดอร์ uploads/'}`);
   console.log('  (กด Ctrl+C เพื่อหยุด)\n');
 });
 // สำรองข้อมูลอัตโนมัติ: ตรวจเวลาทุก ๒๐ วินาที และสำรองย้อนหลังถ้าเปิดเครื่องหลัง 00:00 น.
